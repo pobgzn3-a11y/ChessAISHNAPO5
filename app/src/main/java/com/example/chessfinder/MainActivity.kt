@@ -114,34 +114,61 @@ private fun applyTurn(fen: String, turn: String): String {
 private fun lum(px: Int): Double =
     0.299 * AndroidColor.red(px) + 0.587 * AndroidColor.green(px) + 0.114 * AndroidColor.blue(px)
 
-private fun findCropTop(bitmap: Bitmap, squareSize: Int): Int {
-    if (bitmap.height <= squareSize) return 0
-    var bestTop = 0
-    var bestScore = -1.0
-    val stepY = maxOf(6, bitmap.height / 90)
-    val stepX = maxOf(4, squareSize / 64)
-    val cellH = squareSize / 8f
-    var top = 0
-    while (top <= bitmap.height - squareSize) {
-        var diffSum = 0.0
-        var samples = 0
-        for (r in 1 until 8) {
-            val y = (top + r * cellH).toInt().coerceIn(1, bitmap.height - 2)
-            var x = 0
-            while (x < squareSize) {
-                diffSum += abs(lum(bitmap.getPixel(x, y - 1)) - lum(bitmap.getPixel(x, y + 1)))
-                samples++
-                x += stepX
-            }
-        }
-        val score = if (samples > 0) diffSum / samples else 0.0
-        if (score > bestScore) {
-            bestScore = score
-            bestTop = top
-        }
-        top += stepY
+private fun findBoardSquareRect(bitmap: Bitmap): IntArray {
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w <= 0 || h <= 0) return intArrayOf(0, 0, 1, 1)
+
+    val minSide = minOf(w, h)
+    if (maxOf(w, h).toFloat() / minSide.toFloat() <= 1.25f) {
+        val ox = ((w - minSide) / 2f).toInt().coerceAtLeast(0)
+        val oy = ((h - minSide) / 2f).toInt().coerceAtLeast(0)
+        return intArrayOf(ox, oy, minSide, minSide)
     }
-    return bestTop
+
+    val candidateSizes = listOf(w, (w * 0.92f).toInt(), (w * 0.85f).toInt()).filter { it in 64..minOf(w, h) }
+    var bestSize = w.coerceAtMost(h)
+    var bestX = 0
+    var bestY = 0
+    var bestScore = -1.0
+
+    for (size in candidateSizes) {
+        val maxX = (w - size).coerceAtLeast(0)
+        val maxY = (h - size).coerceAtLeast(0)
+        val stepY = maxOf(8, h / 70)
+        val stepX = maxOf(8, maxX / 4).coerceAtLeast(1)
+        val cellH = size / 8f
+
+        var x = 0
+        while (x <= maxX) {
+            var yTop = 0
+            while (yTop <= maxY) {
+                var diffSum = 0.0
+                var samples = 0
+                for (r in 1 until 8) {
+                    val y = (yTop + r * cellH).toInt().coerceIn(1, h - 2)
+                    var sx = x + 4
+                    while (sx < x + size - 4) {
+                        diffSum += abs(lum(bitmap.getPixel(sx, y - 1)) - lum(bitmap.getPixel(sx, y + 1)))
+                        samples++
+                        sx += maxOf(6, size / 48)
+                    }
+                }
+                val score = if (samples > 0) diffSum / samples else 0.0
+                if (score > bestScore) {
+                    bestScore = score
+                    bestSize = size
+                    bestX = x
+                    bestY = yTop
+                }
+                yTop += stepY
+            }
+            if (maxX == 0) break
+            x += stepX
+        }
+    }
+
+    return intArrayOf(bestX, bestY, bestSize, bestSize)
 }
 
 private fun classifySquare(bitmap: Bitmap, row: Int, col: Int, cellW: Float, cellH: Float): Char? {
@@ -152,13 +179,13 @@ private fun classifySquare(bitmap: Bitmap, row: Int, col: Int, cellW: Float, cel
 
     val bgLum = lum(
         bitmap.getPixel(
-            (xStart + maxOf(1, ((xEnd - xStart) * 0.12f).toInt())).coerceIn(0, bitmap.width - 1),
-            (yStart + maxOf(1, ((yEnd - yStart) * 0.12f).toInt())).coerceIn(0, bitmap.height - 1)
+            (xStart + maxOf(1, ((xEnd - xStart) * 0.1f).toInt())).coerceIn(0, bitmap.width - 1),
+            (yStart + maxOf(1, ((yEnd - yStart) * 0.1f).toInt())).coerceIn(0, bitmap.height - 1)
         )
     )
 
-    val padX = ((xEnd - xStart) * 0.22f).toInt()
-    val padY = ((yEnd - yStart) * 0.22f).toInt()
+    val padX = ((xEnd - xStart) * 0.2f).toInt()
+    val padY = ((yEnd - yStart) * 0.2f).toInt()
     val x0 = (xStart + padX).coerceAtMost(xEnd - 1)
     val y0 = (yStart + padY).coerceAtMost(yEnd - 1)
     val x1 = (xEnd - padX).coerceAtLeast(x0 + 1)
@@ -175,10 +202,10 @@ private fun classifySquare(bitmap: Bitmap, row: Int, col: Int, cellW: Float, cel
         while (x < x1) {
             val v = lum(bitmap.getPixel(x, y))
             total++
-            if (v < 105.0) {
+            if (v < 95.0) {
                 dark++
                 darkLumSum += v
-            } else if (v > 185.0 && abs(v - bgLum) > 22.0) {
+            } else if (v > 205.0 && abs(v - bgLum) > 25.0) {
                 bright++
             }
             x += 2
@@ -190,7 +217,7 @@ private fun classifySquare(bitmap: Bitmap, row: Int, col: Int, cellW: Float, cel
     val darkRatio = dark.toFloat() / total
     val brightRatio = bright.toFloat() / total
 
-    if (darkRatio > 0.14f && abs((darkLumSum / maxOf(1, dark)) - bgLum) > 25.0) {
+    if (darkRatio > 0.16f && abs((darkLumSum / maxOf(1, dark)) - bgLum) > 28.0) {
         return when (row) {
             7 -> 'q'
             6 -> 'p'
@@ -202,11 +229,11 @@ private fun classifySquare(bitmap: Bitmap, row: Int, col: Int, cellW: Float, cel
                 4 -> 'k'
                 else -> 'p'
             }
-            else -> if (darkRatio > 0.28f) 'n' else 'p'
+            else -> if (darkRatio > 0.30f) 'n' else 'p'
         }
     }
 
-    if (brightRatio > 0.14f) {
+    if (brightRatio > 0.16f) {
         return when (row) {
             0 -> 'Q'
             1 -> 'P'
@@ -218,20 +245,20 @@ private fun classifySquare(bitmap: Bitmap, row: Int, col: Int, cellW: Float, cel
                 4 -> 'K'
                 else -> 'P'
             }
-            else -> if (brightRatio > 0.28f) 'N' else 'P'
+            else -> if (brightRatio > 0.30f) 'N' else 'P'
         }
     }
 
     return null
 }
 
-private fun putKingInRow(rowStr: String, kingChar: Char): String {
+private fun putPieceInRow(rowStr: String, pieceChar: Char): String {
     val sb = StringBuilder()
     var placed = false
     for (ch in rowStr) {
         if (!placed && ch in '1'..'8') {
             val count = ch - '0'
-            sb.append(kingChar)
+            sb.append(pieceChar)
             if (count > 1) sb.append(count - 1)
             placed = true
         } else {
@@ -245,23 +272,22 @@ private fun ensureKings(board: String): String {
     val rows = board.split("/").toMutableList()
     if (rows.size != 8) return board
     if (!board.contains('K')) {
-        val i = rows.indexOfFirst { r -> r.any { it in '1'..'8' } }.takeIf { it >= 0 } ?: 7
-        rows[i] = putKingInRow(rows[i], 'K')
+        val i = rows.indexOfLast { r -> r.any { it in '1'..'8' } }.takeIf { it >= 0 } ?: 7
+        rows[i] = putPieceInRow(rows[i], 'K')
     }
     if (!board.contains('k')) {
         val i = rows.indexOfFirst { r -> r.any { it in '1'..'8' } }.takeIf { it >= 0 } ?: 0
-        rows[i] = putKingInRow(rows[i], 'k')
+        rows[i] = putPieceInRow(rows[i], 'k')
     }
     return rows.joinToString("/")
 }
 
 private fun bitmapToFen(bitmap: Bitmap, turn: String): String {
-    val portrait = bitmap.height.toFloat() / maxOf(1, bitmap.width).toFloat() > 1.15f
-    val square = if (portrait) bitmap.width else minOf(bitmap.width, bitmap.height)
-    val ox = if (portrait) 0 else ((bitmap.width - square) / 2f).coerceAtLeast(0f).toInt()
-    val oy = if (portrait) findCropTop(bitmap, square) else ((bitmap.height - square) / 2f).coerceAtLeast(0f).toInt()
-    val w = square.coerceAtMost(bitmap.width - ox).coerceAtLeast(1)
-    val h = square.coerceAtMost(bitmap.height - oy).coerceAtLeast(1)
+    val rect = findBoardSquareRect(bitmap)
+    val ox = rect[0].coerceIn(0, maxOf(0, bitmap.width - 1))
+    val oy = rect[1].coerceIn(0, maxOf(0, bitmap.height - 1))
+    val w = rect[2].coerceAtMost(bitmap.width - ox).coerceAtLeast(1)
+    val h = rect[3].coerceAtMost(bitmap.height - oy).coerceAtLeast(1)
     val cropped = Bitmap.createBitmap(bitmap, ox, oy, w, h)
 
     val cellW = cropped.width / 8f
@@ -296,13 +322,13 @@ private fun fromChessApi(fen: String): BestMoveResult {
         setRequestProperty("Content-Type", "application/json; charset=UTF-8")
         setRequestProperty("Accept", "application/json")
         doOutput = true
-        connectTimeout = 15000
-        readTimeout = 20000
+        connectTimeout = 25000
+        readTimeout = 35000
     }
     return try {
         val bodyJson = JSONObject().apply {
             put("fen", fen.trim())
-            put("depth", 12)
+            put("depth", 8)
         }
         OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
             it.write(bodyJson.toString())
@@ -345,8 +371,8 @@ private fun fromLichess(fen: String): BestMoveResult {
     val conn = (URL("https://lichess.org/api/cloud-eval?fen=$enc&multiPv=1").openConnection() as HttpURLConnection).apply {
         requestMethod = "GET"
         setRequestProperty("Accept", "application/json")
-        connectTimeout = 15000
-        readTimeout = 20000
+        connectTimeout = 25000
+        readTimeout = 35000
     }
     return try {
         val code = conn.responseCode
