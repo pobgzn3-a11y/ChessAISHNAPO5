@@ -1,390 +1,98 @@
-package com.example.chessfinder
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 
-import android.Manifest
-import android.content.Context
-import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
-import android.net.Uri
-import android.os.Bundle
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.compose.setContent
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.File
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
-import java.net.URL
+private fun classifySquarePiece(
+    bitmap: Bitmap,
+    row: Int,
+    col: Int,
+    cellW: Float,
+    cellH: Float
+): Char? {
+    val startX = (col * cellW).toInt().coerceIn(0, bitmap.width - 1)
+    val startY = (row * cellH).toInt().coerceIn(0, bitmap.height - 1)
+    val endX = ((col + 1) * cellW).toInt().coerceIn(startX + 1, bitmap.width)
+    val endY = ((row + 1) * cellH).toInt().coerceIn(startY + 1, bitmap.height)
 
-data class BestMoveResult(
-    val bestMoveText: String,
-    val evaluationText: String,
-    val continuationText: String
-)
+    // أخذ عينة من قلب المربع لتجنب حواف الشبكة
+    val padX = ((endX - startX) * 0.2f).toInt()
+    val padY = ((endY - startY) * 0.2f).toInt()
+    val x0 = (startX + padX).coerceAtMost(endX - 1)
+    val y0 = (startY + padY).coerceAtMost(endY - 1)
+    val x1 = (endX - padX).coerceAtLeast(x0 + 1)
+    val y1 = (endY - padY).coerceAtLeast(y0 + 1)
 
-class MainActivity : ComponentActivity() {
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        setContent {
-            MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
-                    ChessMoveFinderScreen()
-                }
-            }
+    var lumSum = 0.0
+    var brightPixels = 0
+    var darkPixels = 0
+    var count = 0
+
+    for (y in y0 until y1 step 2) {
+        for (x in x0 until x1 step 2) {
+            val px = bitmap.getPixel(x, y)
+            val r = AndroidColor.red(px)
+            val g = AndroidColor.green(px)
+            val b = AndroidColor.blue(px)
+            val lum = 0.299 * r + 0.587 * g + 0.114 * b
+            lumSum += lum
+            if (lum > 185.0) brightPixels++
+            if (lum < 85.0) darkPixels++
+            count++
         }
+    }
+
+    if (count == 0) return null
+    val avgLum = lumSum / count
+    val isLightSquare = (row + col) % 2 == 0
+
+    // تقدير مبدئي لوجود قطعة بناءً على التباين داخل المربع
+    val brightRatio = brightPixels.toFloat() / count
+    val darkRatio = darkPixels.toFloat() / count
+
+    return when {
+        isLightSquare && darkRatio > 0.14f -> if (avgLum < 145.0) 'q' else 'p'
+        !isLightSquare && brightRatio > 0.14f -> if (avgLum > 135.0) 'Q' else 'P'
+        isLightSquare && avgLum < 125.0 -> 'n'
+        !isLightSquare && avgLum > 165.0 -> 'N'
+        else -> null
     }
 }
 
-private fun createTempImageUri(context: Context): Uri {
-    val imagesDir = File(context.cacheDir, "images").apply { mkdirs() }
-    val imageFile = File.createTempFile("board_", ".jpg", imagesDir)
-    return FileProvider.getUriForFile(
-        context,
-        "${context.packageName}.fileprovider",
-        imageFile
+private fun bitmapToFenBoard(bitmap: Bitmap, turn: String): String {
+    val square = minOf(bitmap.width, bitmap.height)
+    val offsetX = ((bitmap.width - square) / 2f).coerceAtLeast(0f)
+    val offsetY = ((bitmap.height - square) / 2f).coerceAtLeast(0f)
+    val cropped = Bitmap.createBitmap(
+        bitmap,
+        offsetX.toInt(),
+        offsetY.toInt(),
+        square.coerceAtMost(bitmap.width),
+        square.coerceAtMost(bitmap.height)
     )
-}
 
-private fun applyTurnToFen(fen: String, turn: String): String {
-    val parts = fen.trim().split(Regex("\\s+")).toMutableList()
-    if (parts.isEmpty()) return fen
-    if (parts.size == 1) {
-        parts.add(turn)
-        parts.add("-")
-        parts.add("-")
-        parts.add("0")
-        parts.add("1")
-    } else {
-        parts[1] = turn
-    }
-    return parts.joinToString(" ")
-}
+    val cellW = cropped.width / 8f
+    val cellH = cropped.height / 8f
+    val rows = mutableListOf<String>()
 
-private suspend fun fetchBestMoveFromApi(fen: String): Result<BestMoveResult> =
-    withContext(Dispatchers.IO) {
-        try {
-            val url = URL("https://chess-api.com/v1")
-            val connection = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                setRequestProperty("Accept", "application/json")
-                doOutput = true
-                connectTimeout = 10000
-                readTimeout = 15000
-            }
-
-            val payload = JSONObject().apply {
-                put("fen", fen.trim())
-            }
-
-            OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(payload.toString())
-                writer.flush()
-            }
-
-            val code = connection.responseCode
-            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            val body = BufferedReader(InputStreamReader(stream)).use { it.readText() }
-            connection.disconnect()
-
-            if (code !in 200..299) {
-                return@withContext Result.failure(Exception("خطأ من الخادم ($code): $body"))
-            }
-
-            val json = JSONObject(body)
-            val san = json.optString("san", "")
-            val from = json.optString("from", "")
-            val to = json.optString("to", "")
-            val moveLabel = when {
-                san.isNotBlank() && from.isNotBlank() && to.isNotBlank() -> "$san ($from → $to)"
-                san.isNotBlank() -> san
-                from.isNotBlank() && to.isNotBlank() -> "$from → $to"
-                else -> json.optString("text", "لم يتم إرجاع نقلة واضحة")
-            }
-
-            val evalText = when {
-                json.has("mate") && !json.isNull("mate") -> "إماتة خلال ${json.optInt("mate")} نقلات"
-                json.has("eval") && !json.isNull("eval") -> "التقييم: ${json.optDouble("eval")}"
-                else -> "التقييم غير متوفر"
-            }
-
-            val continuation = json.optJSONArray("continuationArr")?.let { arr ->
-                (0 until minOf(arr.length(), 5)).joinToString(" ") { idx -> arr.optString(idx) }
-            }.orEmpty()
-
-            Result.success(
-                BestMoveResult(
-                    bestMoveText = moveLabel,
-                    evaluationText = evalText,
-                    continuationText = continuation
-                )
-            )
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-@Composable
-fun ChessMoveFinderScreen() {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-
-    var selectedImageUri by remember { mutableStateOf<Uri?>(null) }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
-    var turn by remember { mutableStateOf("w") }
-    var fenInput by remember {
-        mutableStateOf("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
-    }
-    var isLoading by remember { mutableStateOf(false) }
-    var result by remember { mutableStateOf<BestMoveResult?>(null) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
-
-    val galleryLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            selectedImageUri = uri
-            errorMessage = null
-        }
-    }
-
-    val cameraLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicture()
-    ) { success: Boolean ->
-        if (success && pendingCameraUri != null) {
-            selectedImageUri = pendingCameraUri
-            errorMessage = null
-        }
-    }
-
-    fun launchCameraSafely() {
-        val uri = createTempImageUri(context)
-        pendingCameraUri = uri
-        cameraLauncher.launch(uri)
-    }
-
-    val cameraPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted: Boolean ->
-        if (granted) {
-            launchCameraSafely()
-        } else {
-            errorMessage = "يرجى السماح بصلاحية الكاميرا أو اختيار لقطة شاشة من المعرض."
-        }
-    }
-
-    val bitmap = remember(selectedImageUri) {
-        selectedImageUri?.let { uri ->
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    BitmapFactory.decodeStream(input)?.asImageBitmap()
-                }
-            }.getOrNull()
-        }
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Text(
-            text = "مستكشف أفضل نقلة شطرنج",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Button(
-                onClick = {
-                    val granted = ContextCompat.checkSelfPermission(
-                        context,
-                        Manifest.permission.CAMERA
-                    ) == PackageManager.PERMISSION_GRANTED
-                    if (granted) {
-                        launchCameraSafely()
-                    } else {
-                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                    }
-                },
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("تصوير بالكاميرا")
-            }
-
-            OutlinedButton(
-                onClick = {
-                    galleryLauncher.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                    )
-                },
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("لقطة شاشة / صورة")
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(210.dp)
-                .background(Color(0xFFF0F0F0)),
-            contentAlignment = Alignment.Center
-        ) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap,
-                    contentDescription = "صورة رقعة الشطرنج أو لقطة الشاشة",
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Fit
-                )
+    for (r in 0 until 8) {
+        val sb = StringBuilder()
+        var emptyCount = 0
+        for (c in 0 until 8) {
+            val piece = classifySquarePiece(cropped, r, c, cellW, cellH)
+            if (piece == null) {
+                emptyCount++
             } else {
-                Text(
-                    text = "اختر لقطة شاشة أو التقط صورة للرقعة للمرجع",
-                    color = Color.DarkGray
-                )
-            }
-        }
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Text("دور اللعب:", fontWeight = FontWeight.Medium)
-            FilterChip(
-                selected = turn == "w",
-                onClick = {
-                    turn = "w"
-                    fenInput = applyTurnToFen(fenInput, "w")
-                },
-                label = { Text("الأبيض (w)") }
-            )
-            FilterChip(
-                selected = turn == "b",
-                onClick = {
-                    turn = "b"
-                    fenInput = applyTurnToFen(fenInput, "b")
-                },
-                label = { Text("الأسود (b)") }
-            )
-        }
-
-        OutlinedTextField(
-            value = fenInput,
-            onValueChange = { fenInput = it },
-            label = { Text("نص الموقف (FEN)") },
-            modifier = Modifier.fillMaxWidth(),
-            minLines = 2,
-            maxLines = 4
-        )
-
-        Button(
-            onClick = {
-                isLoading = true
-                errorMessage = null
-                result = null
-                scope.launch {
-                    val preparedFen = applyTurnToFen(fenInput, turn)
-                    val apiResult = fetchBestMoveFromApi(preparedFen)
-                    isLoading = false
-                    apiResult.fold(
-                        onSuccess = { result = it },
-                        onFailure = { errorMessage = it.message ?: "تعذر الاتصال بالخدمة" }
-                    )
+                if (emptyCount > 0) {
+                    sb.append(emptyCount)
+                    emptyCount = 0
                 }
-            },
-            enabled = !isLoading && fenInput.isNotBlank(),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            if (isLoading) {
-                CircularProgressIndicator(strokeWidth = 2.dp)
-            } else {
-                Text("ابحث عن أفضل نقلة عبر الإنترنت")
+                sb.append(piece)
             }
         }
-
-        errorMessage?.let { msg ->
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = msg,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                    modifier = Modifier.padding(12.dp)
-                )
-            }
+        if (emptyCount > 0) {
+            sb.append(emptyCount)
         }
-
-        result?.let { best ->
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Text(
-                        text = "أفضل نقلة: ${best.bestMoveText}",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(text = best.evaluationText)
-                    if (best.continuationText.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(text = "المسار المتوقع: ${best.continuationText}")
-                    }
-                }
-            }
-        }
+        rows.add(sb.toString().ifEmpty { "8" })
     }
+
+    return "${rows.joinToString("/")} $turn - - 0 1"
 }
