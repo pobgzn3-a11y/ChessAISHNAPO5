@@ -56,6 +56,7 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
@@ -340,16 +341,16 @@ private fun fromChessApi(fen: String): BestMoveResult {
         val code = conn.responseCode
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
         val text = BufferedReader(InputStreamReader(stream)).use { it.readText() }
-        if (code !in 200..299) throw Exception("Chess-API ($code): $text")
+        if (code !in 200..299) throw Exception("Chess-API ($code):$text")
 
         val json = JSONObject(text)
         val san = json.optString("san", "")
         val from = json.optString("from", "")
         val to = json.optString("to", "")
         val move = when {
-            san.isNotBlank() && from.isNotBlank() && to.isNotBlank() -> "$san ($from -> $to)"
+            san.isNotBlank() && from.isNotBlank() && to.isNotBlank() -> "$san ($from ->$to)"
             san.isNotBlank() -> san
-            from.isNotBlank() && to.isNotBlank() -> "$from -> $to"
+            from.isNotBlank() && to.isNotBlank() -> "$from ->$to"
             else -> json.optString("text", "لم يتم إرجاع نقلة واضحة")
         }
         val eval = when {
@@ -360,7 +361,7 @@ private fun fromChessApi(fen: String): BestMoveResult {
         val cont = json.optJSONArray("continuationArr")?.let { arr ->
             (0 until minOf(arr.length(), 5)).map { i -> arr.optString(i) }.joinToString(" ")
         }.orEmpty()
-        val query = if (san.isNotBlank()) "Stockfish best move $san ${fen.substringBefore(" ")}"
+        val query = if (san.isNotBlank()) "Stockfish best move $san${fen.substringBefore(" ")}"
         else "Stockfish chess position ${fen.substringBefore(" ")}"
 
         BestMoveResult("Stockfish (Chess-API)", move, eval, cont, query)
@@ -381,7 +382,7 @@ private fun fromLichess(fen: String): BestMoveResult {
         val code = conn.responseCode
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
         val text = BufferedReader(InputStreamReader(stream)).use { it.readText() }
-        if (code !in 200..299) throw Exception("Lichess ($code): $text")
+        if (code !in 200..299) throw Exception("Lichess ($code):$text")
 
         val json = JSONObject(text)
         val pv = json.optJSONArray("pvs")?.optJSONObject(0)
@@ -398,193 +399,53 @@ private fun fromLichess(fen: String): BestMoveResult {
             best,
             eval,
             cont,
-            "Stockfish best move $best ${fen.substringBefore(" ")}"
+            "Stockfish best move $best${fen.substringBefore(" ")}"
         )
     } finally {
         conn.disconnect()
     }
 }
 
-private suspend fun fetchStockfish(fen: String, engine: String): Result<BestMoveResult> =
-    withContext(Dispatchers.IO) {
-        try {
-            Result.success(if (engine == "lichess") fromLichess(fen) else fromChessApi(fen))
-        } catch (err: Exception) {
-            try {
-                Result.success(if (engine == "lichess") fromChessApi(fen) else fromLichess(fen))
-            } catch (_: Exception) {
-                Result.failure(err)
-            }
-        }
+private fun fromGeminiAi(fen: String, turn: String, apiKey: String): BestMoveResult {
+    val cleanKey = apiKey.trim()
+    if (cleanKey.isBlank()) {
+        throw Exception("يرجى إدخال مفتاح Gemini API في الحقل المخصص أولاً.")
     }
-
-private fun openGoogle(context: Context, query: String) {
-    val q = URLEncoder.encode(query, "UTF-8")
-    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=$q")))
-}
-
-@Composable
-fun ChessMoveFinderScreen() {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-
-    var imageUri by remember { mutableStateOf<Uri?>(null) }
-    var cameraUri by remember { mutableStateOf<Uri?>(null) }
-    var turn by remember { mutableStateOf("w") }
-    var engine by remember { mutableStateOf("chessapi") }
-    var fenText by remember { mutableStateOf("rnbqk1nr/pppppppp/8/8/3Pn3/8/PPP2PPP/RNBQKBNR w KQkq - 0 1") }
-    var loading by remember { mutableStateOf(false) }
-    var bestResult by remember { mutableStateOf<BestMoveResult?>(null) }
-    var errorText by remember { mutableStateOf<String?>(null) }
-
-    val pickGallery = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) {
-            imageUri = uri
-            errorText = null
-            decodeBitmap(context, uri)?.let { fenText = bitmapToFen(it, turn) }
-        }
+    val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
+    val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+        requestMethod = "POST"
+        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+        setRequestProperty("x-goog-api-key", cleanKey)
+        doOutput = true
+        connectTimeout = 25000
+        readTimeout = 35000
     }
+    return try {
+        val prompt = "Analyze chess FEN: ${fen.trim()} (turn:$turn). Return best move on line 1 and a brief Arabic explanation on line 2."
+        val part = JSONObject().put("text", prompt)
+        val content = JSONObject().put("parts", JSONArray().put(part))
+        val bodyJson = JSONObject().put("contents", JSONArray().put(content))
 
-    val takePhoto = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
-        if (ok && cameraUri != null) {
-            val u = cameraUri!!
-            imageUri = u
-            errorText = null
-            decodeBitmap(context, u)?.let { fenText = bitmapToFen(it, turn) }
-        }
-    }
-
-    fun startCamera() {
-        val u = createTempImageUri(context)
-        cameraUri = u
-        takePhoto.launch(u)
-    }
-
-    val askCameraPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startCamera() else errorText = "يرجى السماح بصلاحية الكاميرا أو اختيار صورة من المعرض."
-    }
-
-    val bmp = remember(imageUri) { imageUri?.let { decodeBitmap(context, it) } }
-    val imgBitmap = remember(bmp) { bmp?.asImageBitmap() }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Text("مستكشف أفضل نقلة (Stockfish)", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                onClick = {
-                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                        startCamera()
-                    } else {
-                        askCameraPerm.launch(Manifest.permission.CAMERA)
-                    }
-                },
-                modifier = Modifier.weight(1f)
-            ) { Text("تصوير بالكاميرا") }
-
-            OutlinedButton(
-                onClick = { pickGallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                modifier = Modifier.weight(1f)
-            ) { Text("لقطة شاشة / صورة") }
+        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
+            it.write(bodyJson.toString())
+            it.flush()
         }
 
-        Box(
-            modifier = Modifier.fillMaxWidth().height(220.dp).background(Color(0xFFF0F0F0)),
-            contentAlignment = Alignment.Center
-        ) {
-            if (imgBitmap != null) {
-                Image(bitmap = imgBitmap, contentDescription = "صورة الرقعة", modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-            } else {
-                Text("اختر لقطة شاشة للرقعة لاستخراج الموقف", color = Color.DarkGray)
-            }
-        }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val text = BufferedReader(InputStreamReader(stream)).use { it.readText() }
+        if (code !in 200..299) throw Exception("Gemini AI ($code):$text")
 
-        OutlinedButton(
-            onClick = {
-                val current = bmp
-                if (current != null) {
-                    fenText = bitmapToFen(current, turn)
-                    errorText = null
-                } else {
-                    errorText = "اختر لقطة شاشة أو التقط صورة أولاً."
-                }
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) { Text("إعادة استخراج FEN من الصورة") }
+        val json = JSONObject(text)
+        val reply = json.optJSONArray("candidates")
+            ?.optJSONObject(0)
+            ?.optJSONObject("content")
+            ?.optJSONArray("parts")
+            ?.optJSONObject(0)
+            ?.optString("text", "")
+            .orEmpty()
+            .trim()
 
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("الدور:", fontWeight = FontWeight.Medium)
-            FilterChip(selected = turn == "w", onClick = { turn = "w"; fenText = applyTurn(fenText, "w") }, label = { Text("الأبيض (w)") })
-            FilterChip(selected = turn == "b", onClick = { turn = "b"; fenText = applyTurn(fenText, "b") }, label = { Text("الأسود (b)") })
-        }
-
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("المحرك:", fontWeight = FontWeight.Medium)
-            FilterChip(selected = engine == "chessapi", onClick = { engine = "chessapi" }, label = { Text("Chess-API") })
-            FilterChip(selected = engine == "lichess", onClick = { engine = "lichess" }, label = { Text("Lichess") })
-        }
-
-        OutlinedTextField(
-            value = fenText,
-            onValueChange = { fenText = it },
-            label = { Text("نص الموقف (FEN)") },
-            modifier = Modifier.fillMaxWidth(),
-            minLines = 2,
-            maxLines = 4
-        )
-
-        Button(
-            onClick = {
-                loading = true
-                errorText = null
-                bestResult = null
-                scope.launch {
-                    val res = fetchStockfish(applyTurn(fenText, turn), engine)
-                    loading = false
-                    if (res.isSuccess) bestResult = res.getOrNull()
-                    else errorText = res.exceptionOrNull()?.message ?: "تعذر الاتصال بمحرك Stockfish"
-                }
-            },
-            enabled = !loading && fenText.isNotBlank(),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            if (loading) CircularProgressIndicator(strokeWidth = 2.dp) else Text("أفضل نقلة عبر Stockfish")
-        }
-
-        OutlinedButton(
-            onClick = {
-                val q = bestResult?.searchQueryText ?: "Stockfish best move ${fenText.substringBefore(" ")}"
-                openGoogle(context, q)
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) { Text("بحث سريع في Google") }
-
-        errorText?.let { msg ->
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer), modifier = Modifier.fillMaxWidth()) {
-                Text(msg, color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.padding(12.dp))
-            }
-        }
-
-        bestResult?.let { item ->
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Text("المحرك: " + item.engineName, style = MaterialTheme.typography.labelLarge)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text("أفضل نقلة: " + item.bestMoveText, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(item.evaluationText)
-                    if (item.continuationText.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text("المسار المتوقع: " + item.continuationText)
-                    }
-                }
-            }
-        }
-    }
-}
+        val lines = reply.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val move = lines.firstOrNull() ?: "لم يتم إرجاع نقلة"
+        val reason = lines.drop(1).joinToString(" ").ifBlank { "اقتراح عبر الذكاء
