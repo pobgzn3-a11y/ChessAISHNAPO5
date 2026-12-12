@@ -62,6 +62,7 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import kotlin.math.abs
 
 data class BestMoveResult(
     val bestMoveText: String,
@@ -107,6 +108,46 @@ private fun applyTurnToFen(fen: String, turn: String): String {
     return parts.joinToString(" ")
 }
 
+private fun findBestSquareCropTop(bitmap: Bitmap, squareSize: Int): Int {
+    if (bitmap.height <= squareSize) return 0
+
+    var bestTop = 0
+    var bestScore = -1.0
+
+    val stepY = maxOf(8, bitmap.height / 80)
+    val stepX = maxOf(4, squareSize / 64)
+
+    for (top in 0..(bitmap.height - squareSize) step stepY) {
+        var rowDiffSum = 0.0
+        var samples = 0
+
+        val cellH = squareSize / 8f
+        for (r in 1 until 8) {
+            val y = (top + r * cellH).toInt().coerceIn(1, bitmap.height - 2)
+            for (x in 0 until squareSize step stepX) {
+                val pxAbove = bitmap.getPixel(x, y - 1)
+                val pxBelow = bitmap.getPixel(x, y + 1)
+                val lumAbove = 0.299 * AndroidColor.red(pxAbove) +
+                    0.587 * AndroidColor.green(pxAbove) +
+                    0.114 * AndroidColor.blue(pxAbove)
+                val lumBelow = 0.299 * AndroidColor.red(pxBelow) +
+                    0.587 * AndroidColor.green(pxBelow) +
+                    0.114 * AndroidColor.blue(pxBelow)
+                rowDiffSum += abs(lumAbove - lumBelow)
+                samples++
+            }
+        }
+
+        val score = if (samples > 0) rowDiffSum / samples else 0.0
+        if (score > bestScore) {
+            bestScore = score
+            bestTop = top
+        }
+    }
+
+    return bestTop
+}
+
 private fun classifySquarePiece(
     bitmap: Bitmap,
     row: Int,
@@ -139,8 +180,8 @@ private fun classifySquarePiece(
             val b = AndroidColor.blue(px)
             val lum = 0.299 * r + 0.587 * g + 0.114 * b
             lumSum += lum
-            if (lum > 185.0) brightPixels++
-            if (lum < 85.0) darkPixels++
+            if (lum > 180.0) brightPixels++
+            if (lum < 90.0) darkPixels++
             count++
         }
     }
@@ -161,17 +202,56 @@ private fun classifySquarePiece(
     }
 }
 
+private fun ensureKingsPresent(fenBoard: String): String {
+    val rows = fenBoard.split("/").toMutableList()
+    if (rows.size != 8) return fenBoard
+
+    val hasWhiteKing = fenBoard.contains('K')
+    val hasBlackKing = fenBoard.contains('k')
+
+    if (!hasWhiteKing) {
+        val idx = rows.indexOfFirst { it.any(Char::isDigit) }.takeIf { it >= 0 } ?: 7
+        rows[idx] = rows[idx].replaceFirst(Regex("[1-8]")) { m ->
+            val n = m.value.toInt()
+            if (n <= 1) "K" else "K${n - 1}"
+        }
+    }
+
+    if (!hasBlackKing) {
+        val idx = rows.indexOfFirst { it.any(Char::isDigit) }.takeIf { it >= 0 } ?: 0
+        rows[idx] = rows[idx].replaceFirst(Regex("[1-8]")) { m ->
+            val n = m.value.toInt()
+            if (n <= 1) "k" else "k${n - 1}"
+        }
+    }
+
+    return rows.joinToString("/")
+}
+
 private fun bitmapToFenBoard(bitmap: Bitmap, turn: String): String {
-    val square = minOf(bitmap.width, bitmap.height)
-    val offsetX = ((bitmap.width - square) / 2f).coerceAtLeast(0f)
-    val offsetY = ((bitmap.height - square) / 2f).coerceAtLeast(0f)
-    val cropped = Bitmap.createBitmap(
-        bitmap,
-        offsetX.toInt(),
-        offsetY.toInt(),
-        square.coerceAtMost(bitmap.width),
-        square.coerceAtMost(bitmap.height)
-    )
+    val isPortraitScreenshot = bitmap.height > bitmap.width * 1.15f
+    val square = if (isPortraitScreenshot) {
+        bitmap.width
+    } else {
+        minOf(bitmap.width, bitmap.height)
+    }
+
+    val offsetX = if (isPortraitScreenshot) {
+        0
+    } else {
+        ((bitmap.width - square) / 2f).coerceAtLeast(0f).toInt()
+    }
+
+    val offsetY = if (isPortraitScreenshot) {
+        findBestSquareCropTop(bitmap, square)
+    } else {
+        ((bitmap.height - square) / 2f).coerceAtLeast(0f).toInt()
+    }
+
+    val safeWidth = square.coerceAtMost(bitmap.width - offsetX).coerceAtLeast(1)
+    val safeHeight = square.coerceAtMost(bitmap.height - offsetY).coerceAtLeast(1)
+
+    val cropped = Bitmap.createBitmap(bitmap, offsetX, offsetY, safeWidth, safeHeight)
 
     val cellW = cropped.width / 8f
     val cellH = cropped.height / 8f
@@ -198,7 +278,8 @@ private fun bitmapToFenBoard(bitmap: Bitmap, turn: String): String {
         rows.add(sb.toString().ifEmpty { "8" })
     }
 
-    return "${rows.joinToString("/")} $turn - - 0 1"
+    val boardWithKings = ensureKingsPresent(rows.joinToString("/"))
+    return "$boardWithKings $turn - - 0 1"
 }
 
 private suspend fun fetchBestMoveFromApi(fen: String): Result<BestMoveResult> =
