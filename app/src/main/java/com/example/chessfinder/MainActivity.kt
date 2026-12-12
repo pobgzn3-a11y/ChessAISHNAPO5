@@ -84,13 +84,13 @@ class MainActivity : ComponentActivity() {
 }
 
 private fun createTempImageUri(context: Context): Uri {
-    val imagesDir = File(context.cacheDir, "images").apply { mkdirs() }
+    val imagesDir = File(context.cacheDir, "images")
+    if (!imagesDir.exists()) {
+        imagesDir.mkdirs()
+    }
     val imageFile = File.createTempFile("board_", ".jpg", imagesDir)
-    return FileProvider.getUriForFile(
-        context,
-        "${context.packageName}.fileprovider",
-        imageFile
-    )
+    val authority = context.packageName + ".fileprovider"
+    return FileProvider.getUriForFile(context, authority, imageFile)
 }
 
 private fun applyTurnToFen(fen: String, turn: String): String {
@@ -116,15 +116,19 @@ private fun findBestSquareCropTop(bitmap: Bitmap, squareSize: Int): Int {
 
     val stepY = maxOf(8, bitmap.height / 80)
     val stepX = maxOf(4, squareSize / 64)
+    val maxTop = bitmap.height - squareSize
 
-    for (top in 0..(bitmap.height - squareSize) step stepY) {
+    var top = 0
+    while (top <= maxTop) {
         var rowDiffSum = 0.0
         var samples = 0
 
         val cellH = squareSize / 8f
         for (r in 1 until 8) {
-            val y = (top + r * cellH).toInt().coerceIn(1, bitmap.height - 2)
-            for (x in 0 until squareSize step stepX) {
+            val rawY = top + (r * cellH).toInt()
+            val y = rawY.coerceIn(1, bitmap.height - 2)
+            var x = 0
+            while (x < squareSize) {
                 val pxAbove = bitmap.getPixel(x, y - 1)
                 val pxBelow = bitmap.getPixel(x, y + 1)
                 val lumAbove = 0.299 * AndroidColor.red(pxAbove) +
@@ -135,6 +139,7 @@ private fun findBestSquareCropTop(bitmap: Bitmap, squareSize: Int): Int {
                     0.114 * AndroidColor.blue(pxBelow)
                 rowDiffSum += abs(lumAbove - lumBelow)
                 samples++
+                x += stepX
             }
         }
 
@@ -143,6 +148,7 @@ private fun findBestSquareCropTop(bitmap: Bitmap, squareSize: Int): Int {
             bestScore = score
             bestTop = top
         }
+        top += stepY
     }
 
     return bestTop
@@ -172,8 +178,10 @@ private fun classifySquarePiece(
     var darkPixels = 0
     var count = 0
 
-    for (y in y0 until y1 step 2) {
-        for (x in x0 until x1 step 2) {
+    var y = y0
+    while (y < y1) {
+        var x = x0
+        while (x < x1) {
             val px = bitmap.getPixel(x, y)
             val r = AndroidColor.red(px)
             val g = AndroidColor.green(px)
@@ -183,7 +191,9 @@ private fun classifySquarePiece(
             if (lum > 180.0) brightPixels++
             if (lum < 90.0) darkPixels++
             count++
+            x += 2
         }
+        y += 2
     }
 
     if (count == 0) return null
@@ -291,19 +301,19 @@ private fun bitmapToFenBoard(bitmap: Bitmap, turn: String): String {
     return "$boardWithKings$turn - - 0 1"
 }
 
-private suspend fun fetchBestMoveFromApi(fen: String): Result<BestMoveResult> =
+private suspend fun fetchBestMoveFromApi(fen: String): BestMoveResult =
     withContext(Dispatchers.IO) {
-        try {
-            val url = URL("https://chess-api.com/v1")
-            val connection = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                setRequestProperty("Accept", "application/json")
-                doOutput = true
-                connectTimeout = 10000
-                readTimeout = 15000
-            }
+        val url = URL("https://chess-api.com/v1")
+        val connection = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            setRequestProperty("Accept", "application/json")
+            doOutput = true
+            connectTimeout = 10000
+            readTimeout = 15000
+        }
 
+        try {
             val payload = JSONObject().apply {
                 put("fen", fen.trim())
             }
@@ -316,23 +326,14 @@ private suspend fun fetchBestMoveFromApi(fen: String): Result<BestMoveResult> =
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val body = BufferedReader(InputStreamReader(stream)).use { it.readText() }
-            connection.disconnect()
 
             if (code !in 200..299) {
-                return@withContext Result.failure(Exception("خطأ من الخادم ($code):$body"))
+                throw Exception("خطأ من الخادم ($code):$body")
             }
 
             val json = JSONObject(body)
             val san = json.optString("san", "")
             val from = json.optString("from", "")
             val to = json.optString("to", "")
-            val moveLabel = when {
-                san.isNotBlank() && from.isNotBlank() && to.isNotBlank() -> "$san ($from ->$to)"
-                san.isNotBlank() -> san
-                from.isNotBlank() && to.isNotBlank() -> "$from ->$to"
-                else -> json.optString("text", "لم يتم إرجاع نقلة واضحة")
-            }
-
-            val evalText = when {
-                json.has("mate") && !json.isNull("mate") -> "إماتة خلال ${json.optInt("mate")} نقلات"
-                json.has("eval") && !json.isNull("eval") -> "التقييم
+            val moveLabel = if (san.isNotBlank() && from.isNotBlank() && to.isNotBlank()) {
+                "$san ($from -> $to)" } else if (san.isNotBlank()) { san } else if (from.isNotBlank() && to.isNotBlank()) { "$
