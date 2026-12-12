@@ -126,8 +126,10 @@ private fun findBoardSquareRect(bitmap: Bitmap): IntArray {
         return intArrayOf(ox, oy, minSide, minSide)
     }
 
-    val candidateSizes = listOf(w, (w * 0.92f).toInt(), (w * 0.85f).toInt()).filter { it in 64..minOf(w, h) }
-    var bestSize = w.coerceAtMost(h)
+    val scales = listOf(1.0f, 0.92f, 0.85f, 0.75f, 0.65f, 0.55f, 0.45f)
+    val candidateSizes = scales.map { (w * it).toInt() }.distinct().filter { it in 64..minSide }
+
+    var bestSize = minSide
     var bestX = 0
     var bestY = 0
     var bestScore = -1.0
@@ -135,9 +137,10 @@ private fun findBoardSquareRect(bitmap: Bitmap): IntArray {
     for (size in candidateSizes) {
         val maxX = (w - size).coerceAtLeast(0)
         val maxY = (h - size).coerceAtLeast(0)
-        val stepY = maxOf(8, h / 70)
-        val stepX = maxOf(8, maxX / 4).coerceAtLeast(1)
+        val stepY = maxOf(10, h / 55)
+        val stepX = maxOf(10, w / 20)
         val cellH = size / 8f
+        val xStepSample = maxOf(6, size / 40)
 
         var x = 0
         while (x <= maxX) {
@@ -151,7 +154,7 @@ private fun findBoardSquareRect(bitmap: Bitmap): IntArray {
                     while (sx < x + size - 4) {
                         diffSum += abs(lum(bitmap.getPixel(sx, y - 1)) - lum(bitmap.getPixel(sx, y + 1)))
                         samples++
-                        sx += maxOf(6, size / 48)
+                        sx += xStepSample
                     }
                 }
                 val score = if (samples > 0) diffSum / samples else 0.0
