@@ -67,6 +67,7 @@ import java.net.URLEncoder
 import kotlin.math.abs
 
 data class BestMoveResult(
+    val engineName: String,
     val bestMoveText: String,
     val evaluationText: String,
     val continuationText: String,
@@ -163,7 +164,6 @@ private fun classifySquarePiece(
     val endX = ((col + 1) * cellW).toInt().coerceIn(startX + 1, bitmap.width)
     val endY = ((row + 1) * cellH).toInt().coerceIn(startY + 1, bitmap.height)
 
-    // حواف المربع لقياس لون الخلفية الفعلي للمربع (يشمل المربعات المظللة باللون الأصفر)
     val edgeInsetX = ((endX - startX) * 0.12f).toInt().coerceAtLeast(1)
     val edgeInsetY = ((endY - startY) * 0.12f).toInt().coerceAtLeast(1)
     val bgLum = luminanceOf(
@@ -173,7 +173,6 @@ private fun classifySquarePiece(
         )
     )
 
-    // مركز المربع لفحص وجود قطعة ولونها
     val padX = ((endX - startX) * 0.22f).toInt()
     val padY = ((endY - startY) * 0.22f).toInt()
     val x0 = (startX + padX).coerceAtMost(endX - 1)
@@ -185,7 +184,6 @@ private fun classifySquarePiece(
     var darkCount = 0
     var totalCount = 0
     var darkLumSum = 0.0
-    var brightLumSum = 0.0
 
     var y = y0
     while (y < y1) {
@@ -198,7 +196,6 @@ private fun classifySquarePiece(
                 darkLumSum += lum
             } else if (lum > 185.0 && abs(lum - bgLum) > 22.0) {
                 brightCount++
-                brightLumSum += lum
             }
             x += 2
         }
@@ -210,7 +207,6 @@ private fun classifySquarePiece(
     val darkRatio = darkCount.toFloat() / totalCount
     val brightRatio = brightCount.toFloat() / totalCount
 
-    // قطعة سوداء (داكنة ذات تباين واضح عن خلفية المربع)
     if (darkRatio > 0.14f && abs((darkLumSum / maxOf(1, darkCount)) - bgLum) > 25.0) {
         return when (row) {
             7 -> 'q'
@@ -227,7 +223,6 @@ private fun classifySquarePiece(
         }
     }
 
-    // قطعة بيضاء (فاتحة ومختلفة عن خلفية المربع)
     if (brightRatio > 0.14f) {
         return when (row) {
             0 -> 'Q'
@@ -322,88 +317,156 @@ private fun bitmapToFenBoard(bitmap: Bitmap, turn: String): String {
     }
 
     val boardWithKings = ensureKingsPresent(rows.joinToString("/"))
-    return "$boardWithKings $turn - - 0 1"
+    return "$boardWithKings$turn - - 0 1"
 }
 
-private suspend fun fetchBestMoveFromApi(fen: String): Result<BestMoveResult> =
+private fun queryChessApiStockfish(fen: String): BestMoveResult {
+    val url = URL("https://chess-api.com/v1")
+    val connection = (url.openConnection() as HttpURLConnection).apply {
+        requestMethod = "POST"
+        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+        setRequestProperty("Accept", "application/json")
+        doOutput = true
+        connectTimeout = 15000
+        readTimeout = 20000
+    }
+
+    try {
+        val payload = JSONObject()
+        payload.put("fen", fen.trim())
+        payload.put("depth", 12)
+
+        OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
+            writer.write(payload.toString())
+            writer.flush()
+        }
+
+        val code = connection.responseCode
+        val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+        val body = BufferedReader(InputStreamReader(stream)).use { it.readText() }
+
+        if (code !in 200..299) {
+            throw Exception("Chess-API ($code):$body")
+        }
+
+        val json = JSONObject(body)
+        val san = json.optString("san", "")
+        val from = json.optString("from", "")
+        val to = json.optString("to", "")
+
+        val moveLabel = if (san.isNotBlank() && from.isNotBlank() && to.isNotBlank()) {
+            "$san ($from ->$to)"
+        } else if (san.isNotBlank()) {
+            san
+        } else if (from.isNotBlank() && to.isNotBlank()) {
+            "$from ->$to"
+        } else {
+            json.optString("text", "لم يتم إرجاع نقلة واضحة")
+        }
+
+        val evalText = if (json.has("mate") && !json.isNull("mate")) {
+            "إماتة خلال ${json.optInt("mate")} نقلات"
+        } else if (json.has("eval") && !json.isNull("eval")) {
+            "التقييم: ${json.optDouble("eval")}"
+        } else {
+            "التقييم غير متوفر"
+        }
+
+        val continuation = json.optJSONArray("continuationArr")?.let { arr ->
+            val items = mutableListOf<String>()
+            val limit = minOf(arr.length(), 5)
+            for (i in 0 until limit) {
+                items.add(arr.optString(i))
+            }
+            items.joinToString(" ")
+        } ?: ""
+
+        val queryHint = if (san.isNotBlank()) {
+            "Stockfish best move $san${fen.substringBefore(" ")}"
+        } else {
+            "Stockfish chess position ${fen.substringBefore(" ")}"
+        }
+
+        return BestMoveResult(
+            engineName = "Stockfish (Chess-API)",
+            bestMoveText = moveLabel,
+            evaluationText = evalText,
+            continuationText = continuation,
+            searchQueryText = queryHint
+        )
+    } finally {
+        connection.disconnect()
+    }
+}
+
+private fun queryLichessStockfish(fen: String): BestMoveResult {
+    val encodedFen = URLEncoder.encode(fen.trim(), "UTF-8")
+    val url = URL("https://lichess.org/api/cloud-eval?fen=$encodedFen&multiPv=1")
+    val connection = (url.openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        setRequestProperty("Accept", "application/json")
+        connectTimeout = 15000
+        readTimeout = 20000
+    }
+
+    try {
+        val code = connection.responseCode
+        val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+        val body = BufferedReader(InputStreamReader(stream)).use { it.readText() }
+
+        if (code !in 200..299) {
+            throw Exception("Lichess Stockfish ($code):$body")
+        }
+
+        val json = JSONObject(body)
+        val pvs = json.optJSONArray("pvs")
+        val firstPv = if (pvs != null && pvs.length() > 0) pvs.optJSONObject(0) else null
+        val movesStr = firstPv?.optString("moves", "").orEmpty()
+        val moveList = movesStr.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        val bestMove = moveList.firstOrNull() ?: "لم يتم إرجاع نقلة"
+        val continuation = moveList.take(5).joinToString(" ")
+
+        val evalText = if (firstPv != null && firstPv.has("mate") && !firstPv.isNull("mate")) {
+            "إماتة خلال ${firstPv.optInt("mate")} نقلات"
+        } else if (firstPv != null && firstPv.has("cp") && !firstPv.isNull("cp")) {
+            val pawns = firstPv.optInt("cp") / 100.0
+            "التقييم: $pawns"
+        } else {
+            "التقييم غير متوفر"
+        }
+
+        return BestMoveResult(
+            engineName = "Stockfish Cloud (Lichess)",
+            bestMoveText = bestMove,
+            evaluationText = evalText,
+            continuationText = continuation,
+            searchQueryText = "Stockfish best move $bestMove${fen.substringBefore(" ")}"
+        )
+    } finally {
+        connection.disconnect()
+    }
+}
+
+private suspend fun fetchBestMoveFromStockfish(fen: String, preferredEngine: String): Result<BestMoveResult> =
     withContext(Dispatchers.IO) {
         try {
-            val url = URL("https://chess-api.com/v1")
-            val connection = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                setRequestProperty("Accept", "application/json")
-                doOutput = true
-                connectTimeout = 20000
-                readTimeout = 30000
-            }
-
-            val payload = JSONObject()
-            payload.put("fen", fen.trim())
-            payload.put("depth", 12)
-
-            OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(payload.toString())
-                writer.flush()
-            }
-
-            val code = connection.responseCode
-            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            val body = BufferedReader(InputStreamReader(stream)).use { it.readText() }
-            connection.disconnect()
-
-            if (code !in 200..299) {
-                return@withContext Result.failure(Exception("خطأ من الخادم ($code): $body"))
-            }
-
-            val json = JSONObject(body)
-            val san = json.optString("san", "")
-            val from = json.optString("from", "")
-            val to = json.optString("to", "")
-
-            val moveLabel = if (san.isNotBlank() && from.isNotBlank() && to.isNotBlank()) {
-                "$san ($from -> $to)"
-            } else if (san.isNotBlank()) {
-                san
-            } else if (from.isNotBlank() && to.isNotBlank()) {
-                "$from -> $to"
+            val res = if (preferredEngine == "lichess") {
+                queryLichessStockfish(fen)
             } else {
-                json.optString("text", "لم يتم إرجاع نقلة واضحة")
+                queryChessApiStockfish(fen)
             }
-
-            val evalText = if (json.has("mate") && !json.isNull("mate")) {
-                "إماتة خلال ${json.optInt("mate")} نقلات"
-            } else if (json.has("eval") && !json.isNull("eval")) {
-                "التقييم: ${json.optDouble("eval")}"
-            } else {
-                "التقييم غير متوفر"
-            }
-
-            val continuation = json.optJSONArray("continuationArr")?.let { arr ->
-                val items = mutableListOf<String>()
-                val limit = minOf(arr.length(), 5)
-                for (i in 0 until limit) {
-                    items.add(arr.optString(i))
+            Result.success(res)
+        } catch (primaryError: Exception) {
+            try {
+                val fallback = if (preferredEngine == "lichess") {
+                    queryChessApiStockfish(fen)
+                } else {
+                    queryLichessStockfish(fen)
                 }
-                items.joinToString(" ")
-            } ?: ""
-
-            val queryHint = if (san.isNotBlank()) {
-                "chess best move $san ${fen.substringBefore(" ")}"
-            } else {
-                "chess position analysis ${fen.substringBefore(" ")}"
+                Result.success(fallback)
+            } catch (_: Exception) {
+                Result.failure(primaryError)
             }
-
-            Result.success(
-                BestMoveResult(
-                    bestMoveText = moveLabel,
-                    evaluationText = evalText,
-                    continuationText = continuation,
-                    searchQueryText = queryHint
-                )
-            )
-        } catch (e: Exception) {
-            Result.failure(e)
         }
     }
 
@@ -431,6 +494,7 @@ fun ChessMoveFinderScreen() {
     var selectedImageUri by remember { mutableStateOf<Uri?>(null) }
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     var turn by remember { mutableStateOf("w") }
+    var engineSource by remember { mutableStateOf("chessapi") }
     var fenInput by remember {
         mutableStateOf("rnbqk1nr/pppppppp/8/8/3Pn3/8/PPP2PPP/RNBQKBNR w KQkq - 0 1")
     }
@@ -475,7 +539,7 @@ fun ChessMoveFinderScreen() {
         if (granted) {
             launchCameraSafely()
         } else {
-            errorMessage = "يرجى السماح بصلاحية الكاميرا أو اختيار لقطة شاشة من المعرض."
+            errorMessage = "يرجى السماح بصلاحية الكاميرا أو اختيار صورة من المعرض."
         }
     }
 
@@ -495,7 +559,7 @@ fun ChessMoveFinderScreen() {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = "مستكشف أفضل نقلة شطرنج",
+            text = "مستكشف أفضل نقلة (Stockfish)",
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold
         )
@@ -527,149 +591,4 @@ fun ChessMoveFinderScreen() {
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                     )
                 },
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("لقطة شاشة / صورة")
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(220.dp)
-                .background(Color(0xFFF0F0F0)),
-            contentAlignment = Alignment.Center
-        ) {
-            if (composeBitmap != null) {
-                Image(
-                    bitmap = composeBitmap,
-                    contentDescription = "صورة رقعة الشطرنج",
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Fit
-                )
-            } else {
-                Text(
-                    text = "اختر لقطة شاشة للرقعة لاستخراج الموقف تلقائياً",
-                    color = Color.DarkGray
-                )
-            }
-        }
-
-        OutlinedButton(
-            onClick = {
-                val bmp = androidBitmap
-                if (bmp != null) {
-                    fenInput = bitmapToFenBoard(bmp, turn)
-                    errorMessage = null
-                } else {
-                    errorMessage = "اختر لقطة شاشة أو التقط صورة أولاً."
-                }
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("إعادة استخراج FEN من الصورة")
-        }
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Text("دور اللعب:", fontWeight = FontWeight.Medium)
-            FilterChip(
-                selected = turn == "w",
-                onClick = {
-                    turn = "w"
-                    fenInput = applyTurnToFen(fenInput, "w")
-                },
-                label = { Text("الأبيض (w)") }
-            )
-            FilterChip(
-                selected = turn == "b",
-                onClick = {
-                    turn = "b"
-                    fenInput = applyTurnToFen(fenInput, "b")
-                },
-                label = { Text("الأسود (b)") }
-            )
-        }
-
-        OutlinedTextField(
-            value = fenInput,
-            onValueChange = { fenInput = it },
-            label = { Text("نص الموقف (FEN)") },
-            modifier = Modifier.fillMaxWidth(),
-            minLines = 2,
-            maxLines = 4
-        )
-
-        Button(
-            onClick = {
-                isLoading = true
-                errorMessage = null
-                result = null
-                scope.launch {
-                    val preparedFen = applyTurnToFen(fenInput, turn)
-                    val apiRes = fetchBestMoveFromApi(preparedFen)
-                    isLoading = false
-                    if (apiRes.isSuccess) {
-                        result = apiRes.getOrNull()
-                    } else {
-                        errorMessage = apiRes.exceptionOrNull()?.message ?: "تعذر الاتصال بالخدمة"
-                    }
-                }
-            },
-            enabled = !isLoading && fenInput.isNotBlank(),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            if (isLoading) {
-                CircularProgressIndicator(strokeWidth = 2.dp)
-            } else {
-                Text("إظهار أفضل نقلة")
-            }
-        }
-
-        OutlinedButton(
-            onClick = {
-                val q = result?.searchQueryText ?: "chess best move ${fenInput.substringBefore(" ")}"
-                openGoogleSearch(context, q)
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("بحث سريع في Google")
-        }
-
-        errorMessage?.let { msg ->
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = msg,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                    modifier = Modifier.padding(12.dp)
-                )
-            }
-        }
-
-        result?.let { best ->
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Text(
-                        text = "أفضل نقلة: " + best.bestMoveText,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(text = best.evaluationText)
-                    if (best.continuationText.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(text = "المسار المتوقع: " + best.continuationText)
-                    }
-                }
-            }
-        }
-    }
-}
+                
