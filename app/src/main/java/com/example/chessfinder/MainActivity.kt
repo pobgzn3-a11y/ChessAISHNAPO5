@@ -202,27 +202,36 @@ private fun classifySquarePiece(
     }
 }
 
+private fun placePieceOnEmptySquare(rowStr: String, piece: Char): String {
+    val out = StringBuilder()
+    var placed = false
+    for (ch in rowStr) {
+        if (!placed && ch in '1'..'8') {
+            val n = ch - '0'
+            out.append(piece)
+            if (n > 1) {
+                out.append(n - 1)
+            }
+            placed = true
+        } else {
+            out.append(ch)
+        }
+    }
+    return if (placed) out.toString() else rowStr
+}
+
 private fun ensureKingsPresent(fenBoard: String): String {
     val rows = fenBoard.split("/").toMutableList()
     if (rows.size != 8) return fenBoard
 
-    val hasWhiteKing = fenBoard.contains('K')
-    val hasBlackKing = fenBoard.contains('k')
-
-    if (!hasWhiteKing) {
-        val idx = rows.indexOfFirst { it.any(Char::isDigit) }.takeIf { it >= 0 } ?: 7
-        rows[idx] = rows[idx].replaceFirst(Regex("[1-8]")) { m ->
-            val n = m.value.toInt()
-            if (n <= 1) "K" else "K${n - 1}"
-        }
+    if (!fenBoard.contains('K')) {
+        val idx = rows.indexOfFirst { r -> r.any { it in '1'..'8' } }.takeIf { it >= 0 } ?: 7
+        rows[idx] = placePieceOnEmptySquare(rows[idx], 'K')
     }
 
-    if (!hasBlackKing) {
-        val idx = rows.indexOfFirst { it.any(Char::isDigit) }.takeIf { it >= 0 } ?: 0
-        rows[idx] = rows[idx].replaceFirst(Regex("[1-8]")) { m ->
-            val n = m.value.toInt()
-            if (n <= 1) "k" else "k${n - 1}"
-        }
+    if (!fenBoard.contains('k')) {
+        val idx = rows.indexOfFirst { r -> r.any { it in '1'..'8' } }.takeIf { it >= 0 } ?: 0
+        rows[idx] = placePieceOnEmptySquare(rows[idx], 'k')
     }
 
     return rows.joinToString("/")
@@ -279,7 +288,7 @@ private fun bitmapToFenBoard(bitmap: Bitmap, turn: String): String {
     }
 
     val boardWithKings = ensureKingsPresent(rows.joinToString("/"))
-    return "$boardWithKings $turn - - 0 1"
+    return "$boardWithKings$turn - - 0 1"
 }
 
 private suspend fun fetchBestMoveFromApi(fen: String): Result<BestMoveResult> =
@@ -310,7 +319,7 @@ private suspend fun fetchBestMoveFromApi(fen: String): Result<BestMoveResult> =
             connection.disconnect()
 
             if (code !in 200..299) {
-                return@withContext Result.failure(Exception("خطأ من الخادم ($code): $body"))
+                return@withContext Result.failure(Exception("خطأ من الخادم ($code):$body"))
             }
 
             val json = JSONObject(body)
@@ -318,269 +327,12 @@ private suspend fun fetchBestMoveFromApi(fen: String): Result<BestMoveResult> =
             val from = json.optString("from", "")
             val to = json.optString("to", "")
             val moveLabel = when {
-                san.isNotBlank() && from.isNotBlank() && to.isNotBlank() -> "$san ($from -> $to)"
+                san.isNotBlank() && from.isNotBlank() && to.isNotBlank() -> "$san ($from ->$to)"
                 san.isNotBlank() -> san
-                from.isNotBlank() && to.isNotBlank() -> "$from -> $to"
+                from.isNotBlank() && to.isNotBlank() -> "$from ->$to"
                 else -> json.optString("text", "لم يتم إرجاع نقلة واضحة")
             }
 
             val evalText = when {
                 json.has("mate") && !json.isNull("mate") -> "إماتة خلال ${json.optInt("mate")} نقلات"
-                json.has("eval") && !json.isNull("eval") -> "التقييم: ${json.optDouble("eval")}"
-                else -> "التقييم غير متوفر"
-            }
-
-            val continuation = json.optJSONArray("continuationArr")?.let { arr ->
-                (0 until minOf(arr.length(), 5)).joinToString(" ") { idx -> arr.optString(idx) }
-            }.orEmpty()
-
-            Result.success(
-                BestMoveResult(
-                    bestMoveText = moveLabel,
-                    evaluationText = evalText,
-                    continuationText = continuation
-                )
-            )
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-@Composable
-fun ChessMoveFinderScreen() {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-
-    var selectedImageUri by remember { mutableStateOf<Uri?>(null) }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
-    var turn by remember { mutableStateOf("w") }
-    var fenInput by remember {
-        mutableStateOf("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
-    }
-    var isLoading by remember { mutableStateOf(false) }
-    var result by remember { mutableStateOf<BestMoveResult?>(null) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
-
-    val galleryLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            selectedImageUri = uri
-            errorMessage = null
-        }
-    }
-
-    val cameraLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicture()
-    ) { success: Boolean ->
-        if (success && pendingCameraUri != null) {
-            selectedImageUri = pendingCameraUri
-            errorMessage = null
-        }
-    }
-
-    fun launchCameraSafely() {
-        val uri = createTempImageUri(context)
-        pendingCameraUri = uri
-        cameraLauncher.launch(uri)
-    }
-
-    val cameraPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted: Boolean ->
-        if (granted) {
-            launchCameraSafely()
-        } else {
-            errorMessage = "يرجى السماح بصلاحية الكاميرا أو اختيار لقطة شاشة من المعرض."
-        }
-    }
-
-    val androidBitmap = remember(selectedImageUri) {
-        selectedImageUri?.let { uri ->
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    BitmapFactory.decodeStream(input)
-                }
-            }.getOrNull()
-        }
-    }
-
-    val composeBitmap = remember(androidBitmap) {
-        androidBitmap?.asImageBitmap()
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Text(
-            text = "مستكشف أفضل نقلة شطرنج",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Button(
-                onClick = {
-                    val granted = ContextCompat.checkSelfPermission(
-                        context,
-                        Manifest.permission.CAMERA
-                    ) == PackageManager.PERMISSION_GRANTED
-                    if (granted) {
-                        launchCameraSafely()
-                    } else {
-                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                    }
-                },
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("تصوير بالكاميرا")
-            }
-
-            OutlinedButton(
-                onClick = {
-                    galleryLauncher.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                    )
-                },
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("لقطة شاشة / صورة")
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(210.dp)
-                .background(Color(0xFFF0F0F0)),
-            contentAlignment = Alignment.Center
-        ) {
-            if (composeBitmap != null) {
-                Image(
-                    bitmap = composeBitmap,
-                    contentDescription = "صورة رقعة الشطرنج أو لقطة الشاشة",
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Fit
-                )
-            } else {
-                Text(
-                    text = "اختر لقطة شاشة أو التقط صورة للرقعة للمرجع",
-                    color = Color.DarkGray
-                )
-            }
-        }
-
-        OutlinedButton(
-            onClick = {
-                val bmp = androidBitmap
-                if (bmp != null) {
-                    fenInput = bitmapToFenBoard(bmp, turn)
-                    errorMessage = null
-                } else {
-                    errorMessage = "اختر لقطة شاشة أو التقط صورة أولاً."
-                }
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("استخراج FEN من الصورة")
-        }
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Text("دور اللعب:", fontWeight = FontWeight.Medium)
-            FilterChip(
-                selected = turn == "w",
-                onClick = {
-                    turn = "w"
-                    fenInput = applyTurnToFen(fenInput, "w")
-                },
-                label = { Text("الأبيض (w)") }
-            )
-            FilterChip(
-                selected = turn == "b",
-                onClick = {
-                    turn = "b"
-                    fenInput = applyTurnToFen(fenInput, "b")
-                },
-                label = { Text("الأسود (b)") }
-            )
-        }
-
-        OutlinedTextField(
-            value = fenInput,
-            onValueChange = { fenInput = it },
-            label = { Text("نص الموقف (FEN)") },
-            modifier = Modifier.fillMaxWidth(),
-            minLines = 2,
-            maxLines = 4
-        )
-
-        Button(
-            onClick = {
-                isLoading = true
-                errorMessage = null
-                result = null
-                scope.launch {
-                    val preparedFen = applyTurnToFen(fenInput, turn)
-                    val apiResult = fetchBestMoveFromApi(preparedFen)
-                    isLoading = false
-                    apiResult.fold(
-                        onSuccess = { result = it },
-                        onFailure = { errorMessage = it.message ?: "تعذر الاتصال بالخدمة" }
-                    )
-                }
-            },
-            enabled = !isLoading && fenInput.isNotBlank(),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            if (isLoading) {
-                CircularProgressIndicator(strokeWidth = 2.dp)
-            } else {
-                Text("ابحث عن أفضل نقلة عبر الإنترنت")
-            }
-        }
-
-        errorMessage?.let { msg ->
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = msg,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                    modifier = Modifier.padding(12.dp)
-                )
-            }
-        }
-
-        result?.let { best ->
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Text(
-                        text = "أفضل نقلة: " + best.bestMoveText,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(text = best.evaluationText)
-                    if (best.continuationText.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(text = "المسار المتوقع: " + best.continuationText)
-                    }
-                }
-            }
-        }
-    }
-}
+                json.has("eval") && !json.isNull("eval") -> "التقييم
