@@ -1,0 +1,9 @@
+val androidBitmap = remember(selectedImageUri) {
+    selectedImageUri?.let { uri ->
+        runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                BitmapFactory.decodeStream(input)
+            }
+        }.getOrNull()
+    }
+}
