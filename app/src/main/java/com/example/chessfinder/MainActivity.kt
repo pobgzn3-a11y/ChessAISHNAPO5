@@ -2,6 +2,7 @@ package com.example.chessfinder
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -62,12 +63,14 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import kotlin.math.abs
 
 data class BestMoveResult(
     val bestMoveText: String,
     val evaluationText: String,
-    val continuationText: String
+    val continuationText: String,
+    val searchQueryText: String
 )
 
 class MainActivity : ComponentActivity() {
@@ -108,12 +111,18 @@ private fun applyTurnToFen(fen: String, turn: String): String {
     return parts.joinToString(" ")
 }
 
+private fun luminanceOf(px: Int): Double {
+    return 0.299 * AndroidColor.red(px) +
+        0.587 * AndroidColor.green(px) +
+        0.114 * AndroidColor.blue(px)
+}
+
 private fun findBestSquareCropTop(bitmap: Bitmap, squareSize: Int): Int {
     if (bitmap.height <= squareSize) return 0
 
     var bestTop = 0
     var bestScore = -1.0
-    val stepY = maxOf(8, bitmap.height / 80)
+    val stepY = maxOf(6, bitmap.height / 90)
     val stepX = maxOf(4, squareSize / 64)
     val maxTop = bitmap.height - squareSize
 
@@ -123,19 +132,11 @@ private fun findBestSquareCropTop(bitmap: Bitmap, squareSize: Int): Int {
         var samples = 0
         val cellH = squareSize / 8f
         for (r in 1 until 8) {
-            val rawY = top + (r * cellH).toInt()
-            val y = rawY.coerceIn(1, bitmap.height - 2)
+            val y = (top + r * cellH).toInt().coerceIn(1, bitmap.height - 2)
             var x = 0
             while (x < squareSize) {
-                val pxAbove = bitmap.getPixel(x, y - 1)
-                val pxBelow = bitmap.getPixel(x, y + 1)
-                val lumAbove = 0.299 * AndroidColor.red(pxAbove) +
-                    0.587 * AndroidColor.green(pxAbove) +
-                    0.114 * AndroidColor.blue(pxAbove)
-                val lumBelow = 0.299 * AndroidColor.red(pxBelow) +
-                    0.587 * AndroidColor.green(pxBelow) +
-                    0.114 * AndroidColor.blue(pxBelow)
-                rowDiffSum += abs(lumAbove - lumBelow)
+                val diff = abs(luminanceOf(bitmap.getPixel(x, y - 1)) - luminanceOf(bitmap.getPixel(x, y + 1)))
+                rowDiffSum += diff
                 samples++
                 x += stepX
             }
@@ -162,48 +163,88 @@ private fun classifySquarePiece(
     val endX = ((col + 1) * cellW).toInt().coerceIn(startX + 1, bitmap.width)
     val endY = ((row + 1) * cellH).toInt().coerceIn(startY + 1, bitmap.height)
 
-    val padX = ((endX - startX) * 0.2f).toInt()
-    val padY = ((endY - startY) * 0.2f).toInt()
+    // حواف المربع لقياس لون الخلفية الفعلي للمربع (يشمل المربعات المظللة باللون الأصفر)
+    val edgeInsetX = ((endX - startX) * 0.12f).toInt().coerceAtLeast(1)
+    val edgeInsetY = ((endY - startY) * 0.12f).toInt().coerceAtLeast(1)
+    val bgLum = luminanceOf(
+        bitmap.getPixel(
+            (startX + edgeInsetX).coerceIn(0, bitmap.width - 1),
+            (startY + edgeInsetY).coerceIn(0, bitmap.height - 1)
+        )
+    )
+
+    // مركز المربع لفحص وجود قطعة ولونها
+    val padX = ((endX - startX) * 0.22f).toInt()
+    val padY = ((endY - startY) * 0.22f).toInt()
     val x0 = (startX + padX).coerceAtMost(endX - 1)
     val y0 = (startY + padY).coerceAtMost(endY - 1)
     val x1 = (endX - padX).coerceAtLeast(x0 + 1)
     val y1 = (endY - padY).coerceAtLeast(y0 + 1)
 
-    var lumSum = 0.0
-    var brightPixels = 0
-    var darkPixels = 0
-    var count = 0
+    var brightCount = 0
+    var darkCount = 0
+    var totalCount = 0
+    var darkLumSum = 0.0
+    var brightLumSum = 0.0
 
     var y = y0
     while (y < y1) {
         var x = x0
         while (x < x1) {
-            val px = bitmap.getPixel(x, y)
-            val lum = 0.299 * AndroidColor.red(px) +
-                0.587 * AndroidColor.green(px) +
-                0.114 * AndroidColor.blue(px)
-            lumSum += lum
-            if (lum > 180.0) brightPixels++
-            if (lum < 90.0) darkPixels++
-            count++
+            val lum = luminanceOf(bitmap.getPixel(x, y))
+            totalCount++
+            if (lum < 105.0) {
+                darkCount++
+                darkLumSum += lum
+            } else if (lum > 185.0 && abs(lum - bgLum) > 22.0) {
+                brightCount++
+                brightLumSum += lum
+            }
             x += 2
         }
         y += 2
     }
 
-    if (count == 0) return null
-    val avgLum = lumSum / count
-    val isLightSquare = (row + col) % 2 == 0
-    val brightRatio = brightPixels.toFloat() / count
-    val darkRatio = darkPixels.toFloat() / count
+    if (totalCount == 0) return null
 
-    return when {
-        isLightSquare && darkRatio > 0.14f -> if (avgLum < 145.0) 'q' else 'p'
-        !isLightSquare && brightRatio > 0.14f -> if (avgLum > 135.0) 'Q' else 'P'
-        isLightSquare && avgLum < 125.0 -> 'n'
-        !isLightSquare && avgLum > 165.0 -> 'N'
-        else -> null
+    val darkRatio = darkCount.toFloat() / totalCount
+    val brightRatio = brightCount.toFloat() / totalCount
+
+    // قطعة سوداء (داكنة ذات تباين واضح عن خلفية المربع)
+    if (darkRatio > 0.14f && abs((darkLumSum / maxOf(1, darkCount)) - bgLum) > 25.0) {
+        return when (row) {
+            7 -> 'q'
+            6 -> 'p'
+            0 -> when (col) {
+                0, 7 -> 'r'
+                1, 6 -> 'n'
+                2, 5 -> 'b'
+                3 -> 'q'
+                4 -> 'k'
+                else -> 'p'
+            }
+            else -> if (darkRatio > 0.28f) 'n' else 'p'
+        }
     }
+
+    // قطعة بيضاء (فاتحة ومختلفة عن خلفية المربع)
+    if (brightRatio > 0.14f) {
+        return when (row) {
+            0 -> 'Q'
+            1 -> 'P'
+            7 -> when (col) {
+                0, 7 -> 'R'
+                1, 6 -> 'N'
+                2, 5 -> 'B'
+                3 -> 'Q'
+                4 -> 'K'
+                else -> 'P'
+            }
+            else -> if (brightRatio > 0.28f) 'N' else 'P'
+        }
+    }
+
+    return null
 }
 
 private fun placePieceOnEmptySquare(rowStr: String, piece: Char): String {
@@ -242,10 +283,11 @@ private fun ensureKingsPresent(fenBoard: String): String {
 }
 
 private fun bitmapToFenBoard(bitmap: Bitmap, turn: String): String {
-    val isPortrait = bitmap.height > bitmap.width * 1.15f
-    val square = if (isPortrait) bitmap.width else minOf(bitmap.width, bitmap.height)
-    val offsetX = if (isPortrait) 0 else ((bitmap.width - square) / 2f).coerceAtLeast(0f).toInt()
-    val offsetY = if (isPortrait) {
+    val ratio = bitmap.height.toFloat() / maxOf(1, bitmap.width).toFloat()
+    val isPortraitScreenshot = ratio > 1.15f
+    val square = if (isPortraitScreenshot) bitmap.width else minOf(bitmap.width, bitmap.height)
+    val offsetX = if (isPortraitScreenshot) 0 else ((bitmap.width - square) / 2f).coerceAtLeast(0f).toInt()
+    val offsetY = if (isPortraitScreenshot) {
         findBestSquareCropTop(bitmap, square)
     } else {
         ((bitmap.height - square) / 2f).coerceAtLeast(0f).toInt()
@@ -282,6 +324,7 @@ private fun bitmapToFenBoard(bitmap: Bitmap, turn: String): String {
     val boardWithKings = ensureKingsPresent(rows.joinToString("/"))
     return "$boardWithKings $turn - - 0 1"
 }
+
 private suspend fun fetchBestMoveFromApi(fen: String): Result<BestMoveResult> =
     withContext(Dispatchers.IO) {
         try {
@@ -291,12 +334,13 @@ private suspend fun fetchBestMoveFromApi(fen: String): Result<BestMoveResult> =
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 setRequestProperty("Accept", "application/json")
                 doOutput = true
-                connectTimeout = 10000
-                readTimeout = 15000
+                connectTimeout = 20000
+                readTimeout = 30000
             }
 
             val payload = JSONObject()
             payload.put("fen", fen.trim())
+            payload.put("depth", 12)
 
             OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
                 writer.write(payload.toString())
@@ -309,7 +353,7 @@ private suspend fun fetchBestMoveFromApi(fen: String): Result<BestMoveResult> =
             connection.disconnect()
 
             if (code !in 200..299) {
-                return@withContext Result.failure(Exception("Server error $code: $body"))
+                return@withContext Result.failure(Exception("خطأ من الخادم ($code): $body"))
             }
 
             val json = JSONObject(body)
@@ -324,15 +368,15 @@ private suspend fun fetchBestMoveFromApi(fen: String): Result<BestMoveResult> =
             } else if (from.isNotBlank() && to.isNotBlank()) {
                 "$from -> $to"
             } else {
-                json.optString("text", "No move returned")
+                json.optString("text", "لم يتم إرجاع نقلة واضحة")
             }
 
             val evalText = if (json.has("mate") && !json.isNull("mate")) {
-                "Mate in ${json.optInt("mate")}"
+                "إماتة خلال ${json.optInt("mate")} نقلات"
             } else if (json.has("eval") && !json.isNull("eval")) {
-                "Eval: ${json.optDouble("eval")}"
+                "التقييم: ${json.optDouble("eval")}"
             } else {
-                "Eval unavailable"
+                "التقييم غير متوفر"
             }
 
             val continuation = json.optJSONArray("continuationArr")?.let { arr ->
@@ -344,11 +388,18 @@ private suspend fun fetchBestMoveFromApi(fen: String): Result<BestMoveResult> =
                 items.joinToString(" ")
             } ?: ""
 
+            val queryHint = if (san.isNotBlank()) {
+                "chess best move $san ${fen.substringBefore(" ")}"
+            } else {
+                "chess position analysis ${fen.substringBefore(" ")}"
+            }
+
             Result.success(
                 BestMoveResult(
                     bestMoveText = moveLabel,
                     evaluationText = evalText,
-                    continuationText = continuation
+                    continuationText = continuation,
+                    searchQueryText = queryHint
                 )
             )
         } catch (e: Exception) {
@@ -366,6 +417,12 @@ private fun decodeBitmapFromUri(context: Context, uri: Uri): Bitmap? {
     }
 }
 
+private fun openGoogleSearch(context: Context, query: String) {
+    val encoded = URLEncoder.encode(query, "UTF-8")
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=$encoded"))
+    context.startActivity(intent)
+}
+
 @Composable
 fun ChessMoveFinderScreen() {
     val context = LocalContext.current
@@ -375,7 +432,7 @@ fun ChessMoveFinderScreen() {
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     var turn by remember { mutableStateOf("w") }
     var fenInput by remember {
-        mutableStateOf("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
+        mutableStateOf("rnbqk1nr/pppppppp/8/8/3Pn3/8/PPP2PPP/RNBQKBNR w KQkq - 0 1")
     }
     var isLoading by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<BestMoveResult?>(null) }
@@ -387,6 +444,9 @@ fun ChessMoveFinderScreen() {
         if (uri != null) {
             selectedImageUri = uri
             errorMessage = null
+            decodeBitmapFromUri(context, uri)?.let { bmp ->
+                fenInput = bitmapToFenBoard(bmp, turn)
+            }
         }
     }
 
@@ -394,8 +454,12 @@ fun ChessMoveFinderScreen() {
         contract = ActivityResultContracts.TakePicture()
     ) { success: Boolean ->
         if (success && pendingCameraUri != null) {
-            selectedImageUri = pendingCameraUri
+            val uri = pendingCameraUri!!
+            selectedImageUri = uri
             errorMessage = null
+            decodeBitmapFromUri(context, uri)?.let { bmp ->
+                fenInput = bitmapToFenBoard(bmp, turn)
+            }
         }
     }
 
@@ -411,7 +475,7 @@ fun ChessMoveFinderScreen() {
         if (granted) {
             launchCameraSafely()
         } else {
-            errorMessage = "يرجى السماح بصلاحية الكاميرا أو اختيار صورة من المعرض."
+            errorMessage = "يرجى السماح بصلاحية الكاميرا أو اختيار لقطة شاشة من المعرض."
         }
     }
 
@@ -472,7 +536,7 @@ fun ChessMoveFinderScreen() {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(210.dp)
+                .height(220.dp)
                 .background(Color(0xFFF0F0F0)),
             contentAlignment = Alignment.Center
         ) {
@@ -485,7 +549,7 @@ fun ChessMoveFinderScreen() {
                 )
             } else {
                 Text(
-                    text = "اختر لقطة شاشة أو التقط صورة للرقعة للمرجع",
+                    text = "اختر لقطة شاشة للرقعة لاستخراج الموقف تلقائياً",
                     color = Color.DarkGray
                 )
             }
@@ -503,7 +567,7 @@ fun ChessMoveFinderScreen() {
             },
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text("استخراج FEN من الصورة")
+            Text("إعادة استخراج FEN من الصورة")
         }
 
         Row(
@@ -560,8 +624,18 @@ fun ChessMoveFinderScreen() {
             if (isLoading) {
                 CircularProgressIndicator(strokeWidth = 2.dp)
             } else {
-                Text("ابحث عن أفضل نقلة عبر الإنترنت")
+                Text("إظهار أفضل نقلة")
             }
+        }
+
+        OutlinedButton(
+            onClick = {
+                val q = result?.searchQueryText ?: "chess best move ${fenInput.substringBefore(" ")}"
+                openGoogleSearch(context, q)
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("بحث سريع في Google")
         }
 
         errorMessage?.let { msg ->
