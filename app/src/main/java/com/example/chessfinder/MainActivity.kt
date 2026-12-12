@@ -113,7 +113,6 @@ private fun findBestSquareCropTop(bitmap: Bitmap, squareSize: Int): Int {
 
     var bestTop = 0
     var bestScore = -1.0
-
     val stepY = maxOf(8, bitmap.height / 80)
     val stepX = maxOf(4, squareSize / 64)
     val maxTop = bitmap.height - squareSize
@@ -122,7 +121,6 @@ private fun findBestSquareCropTop(bitmap: Bitmap, squareSize: Int): Int {
     while (top <= maxTop) {
         var rowDiffSum = 0.0
         var samples = 0
-
         val cellH = squareSize / 8f
         for (r in 1 until 8) {
             val rawY = top + (r * cellH).toInt()
@@ -142,7 +140,6 @@ private fun findBestSquareCropTop(bitmap: Bitmap, squareSize: Int): Int {
                 x += stepX
             }
         }
-
         val score = if (samples > 0) rowDiffSum / samples else 0.0
         if (score > bestScore) {
             bestScore = score
@@ -150,7 +147,6 @@ private fun findBestSquareCropTop(bitmap: Bitmap, squareSize: Int): Int {
         }
         top += stepY
     }
-
     return bestTop
 }
 
@@ -183,10 +179,9 @@ private fun classifySquarePiece(
         var x = x0
         while (x < x1) {
             val px = bitmap.getPixel(x, y)
-            val r = AndroidColor.red(px)
-            val g = AndroidColor.green(px)
-            val b = AndroidColor.blue(px)
-            val lum = 0.299 * r + 0.587 * g + 0.114 * b
+            val lum = 0.299 * AndroidColor.red(px) +
+                0.587 * AndroidColor.green(px) +
+                0.114 * AndroidColor.blue(px)
             lumSum += lum
             if (lum > 180.0) brightPixels++
             if (lum < 90.0) darkPixels++
@@ -199,7 +194,6 @@ private fun classifySquarePiece(
     if (count == 0) return null
     val avgLum = lumSum / count
     val isLightSquare = (row + col) % 2 == 0
-
     val brightRatio = brightPixels.toFloat() / count
     val darkRatio = darkPixels.toFloat() / count
 
@@ -248,29 +242,17 @@ private fun ensureKingsPresent(fenBoard: String): String {
 }
 
 private fun bitmapToFenBoard(bitmap: Bitmap, turn: String): String {
-    val isPortraitScreenshot = bitmap.height > bitmap.width * 1.15f
-    val square = if (isPortraitScreenshot) {
-        bitmap.width
-    } else {
-        minOf(bitmap.width, bitmap.height)
-    }
-
-    val offsetX = if (isPortraitScreenshot) {
-        0
-    } else {
-        ((bitmap.width - square) / 2f).coerceAtLeast(0f).toInt()
-    }
-
-    val offsetY = if (isPortraitScreenshot) {
+    val isPortrait = bitmap.height > bitmap.width * 1.15f
+    val square = if (isPortrait) bitmap.width else minOf(bitmap.width, bitmap.height)
+    val offsetX = if (isPortrait) 0 else ((bitmap.width - square) / 2f).coerceAtLeast(0f).toInt()
+    val offsetY = if (isPortrait) {
         findBestSquareCropTop(bitmap, square)
     } else {
         ((bitmap.height - square) / 2f).coerceAtLeast(0f).toInt()
     }
-
-    val safeWidth = square.coerceAtMost(bitmap.width - offsetX).coerceAtLeast(1)
-    val safeHeight = square.coerceAtMost(bitmap.height - offsetY).coerceAtLeast(1)
-
-    val cropped = Bitmap.createBitmap(bitmap, offsetX, offsetY, safeWidth, safeHeight)
+    val safeW = square.coerceAtMost(bitmap.width - offsetX).coerceAtLeast(1)
+    val safeH = square.coerceAtMost(bitmap.height - offsetY).coerceAtLeast(1)
+    val cropped = Bitmap.createBitmap(bitmap, offsetX, offsetY, safeW, safeH)
 
     val cellW = cropped.width / 8f
     val cellH = cropped.height / 8f
@@ -298,25 +280,23 @@ private fun bitmapToFenBoard(bitmap: Bitmap, turn: String): String {
     }
 
     val boardWithKings = ensureKingsPresent(rows.joinToString("/"))
-    return "$boardWithKings$turn - - 0 1"
+    return "$boardWithKings $turn - - 0 1"
 }
-
-private suspend fun fetchBestMoveFromApi(fen: String): BestMoveResult =
+private suspend fun fetchBestMoveFromApi(fen: String): Result<BestMoveResult> =
     withContext(Dispatchers.IO) {
-        val url = URL("https://chess-api.com/v1")
-        val connection = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            setRequestProperty("Accept", "application/json")
-            doOutput = true
-            connectTimeout = 10000
-            readTimeout = 15000
-        }
-
         try {
-            val payload = JSONObject().apply {
-                put("fen", fen.trim())
+            val url = URL("https://chess-api.com/v1")
+            val connection = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("Accept", "application/json")
+                doOutput = true
+                connectTimeout = 10000
+                readTimeout = 15000
             }
+
+            val payload = JSONObject()
+            payload.put("fen", fen.trim())
 
             OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
                 writer.write(payload.toString())
@@ -326,14 +306,296 @@ private suspend fun fetchBestMoveFromApi(fen: String): BestMoveResult =
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val body = BufferedReader(InputStreamReader(stream)).use { it.readText() }
+            connection.disconnect()
 
             if (code !in 200..299) {
-                throw Exception("خطأ من الخادم ($code):$body")
+                return@withContext Result.failure(Exception("Server error $code: $body"))
             }
 
             val json = JSONObject(body)
             val san = json.optString("san", "")
             val from = json.optString("from", "")
             val to = json.optString("to", "")
+
             val moveLabel = if (san.isNotBlank() && from.isNotBlank() && to.isNotBlank()) {
-                "$san ($from -> $to)" } else if (san.isNotBlank()) { san } else if (from.isNotBlank() && to.isNotBlank()) { "$
+                "$san ($from -> $to)"
+            } else if (san.isNotBlank()) {
+                san
+            } else if (from.isNotBlank() && to.isNotBlank()) {
+                "$from -> $to"
+            } else {
+                json.optString("text", "No move returned")
+            }
+
+            val evalText = if (json.has("mate") && !json.isNull("mate")) {
+                "Mate in ${json.optInt("mate")}"
+            } else if (json.has("eval") && !json.isNull("eval")) {
+                "Eval: ${json.optDouble("eval")}"
+            } else {
+                "Eval unavailable"
+            }
+
+            val continuation = json.optJSONArray("continuationArr")?.let { arr ->
+                val items = mutableListOf<String>()
+                val limit = minOf(arr.length(), 5)
+                for (i in 0 until limit) {
+                    items.add(arr.optString(i))
+                }
+                items.joinToString(" ")
+            } ?: ""
+
+            Result.success(
+                BestMoveResult(
+                    bestMoveText = moveLabel,
+                    evaluationText = evalText,
+                    continuationText = continuation
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+private fun decodeBitmapFromUri(context: Context, uri: Uri): Bitmap? {
+    return try {
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            BitmapFactory.decodeStream(input)
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+@Composable
+fun ChessMoveFinderScreen() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var selectedImageUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var turn by remember { mutableStateOf("w") }
+    var fenInput by remember {
+        mutableStateOf("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
+    }
+    var isLoading by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf<BestMoveResult?>(null) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    val galleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            selectedImageUri = uri
+            errorMessage = null
+        }
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success: Boolean ->
+        if (success && pendingCameraUri != null) {
+            selectedImageUri = pendingCameraUri
+            errorMessage = null
+        }
+    }
+
+    fun launchCameraSafely() {
+        val uri = createTempImageUri(context)
+        pendingCameraUri = uri
+        cameraLauncher.launch(uri)
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted: Boolean ->
+        if (granted) {
+            launchCameraSafely()
+        } else {
+            errorMessage = "يرجى السماح بصلاحية الكاميرا أو اختيار صورة من المعرض."
+        }
+    }
+
+    val androidBitmap = remember(selectedImageUri) {
+        selectedImageUri?.let { uri -> decodeBitmapFromUri(context, uri) }
+    }
+
+    val composeBitmap = remember(androidBitmap) {
+        androidBitmap?.asImageBitmap()
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = "مستكشف أفضل نقلة شطرنج",
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = {
+                    val granted = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (granted) {
+                        launchCameraSafely()
+                    } else {
+                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                    }
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("تصوير بالكاميرا")
+            }
+
+            OutlinedButton(
+                onClick = {
+                    galleryLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("لقطة شاشة / صورة")
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(210.dp)
+                .background(Color(0xFFF0F0F0)),
+            contentAlignment = Alignment.Center
+        ) {
+            if (composeBitmap != null) {
+                Image(
+                    bitmap = composeBitmap,
+                    contentDescription = "صورة رقعة الشطرنج",
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Fit
+                )
+            } else {
+                Text(
+                    text = "اختر لقطة شاشة أو التقط صورة للرقعة للمرجع",
+                    color = Color.DarkGray
+                )
+            }
+        }
+
+        OutlinedButton(
+            onClick = {
+                val bmp = androidBitmap
+                if (bmp != null) {
+                    fenInput = bitmapToFenBoard(bmp, turn)
+                    errorMessage = null
+                } else {
+                    errorMessage = "اختر لقطة شاشة أو التقط صورة أولاً."
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("استخراج FEN من الصورة")
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("دور اللعب:", fontWeight = FontWeight.Medium)
+            FilterChip(
+                selected = turn == "w",
+                onClick = {
+                    turn = "w"
+                    fenInput = applyTurnToFen(fenInput, "w")
+                },
+                label = { Text("الأبيض (w)") }
+            )
+            FilterChip(
+                selected = turn == "b",
+                onClick = {
+                    turn = "b"
+                    fenInput = applyTurnToFen(fenInput, "b")
+                },
+                label = { Text("الأسود (b)") }
+            )
+        }
+
+        OutlinedTextField(
+            value = fenInput,
+            onValueChange = { fenInput = it },
+            label = { Text("نص الموقف (FEN)") },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 2,
+            maxLines = 4
+        )
+
+        Button(
+            onClick = {
+                isLoading = true
+                errorMessage = null
+                result = null
+                scope.launch {
+                    val preparedFen = applyTurnToFen(fenInput, turn)
+                    val apiRes = fetchBestMoveFromApi(preparedFen)
+                    isLoading = false
+                    if (apiRes.isSuccess) {
+                        result = apiRes.getOrNull()
+                    } else {
+                        errorMessage = apiRes.exceptionOrNull()?.message ?: "تعذر الاتصال بالخدمة"
+                    }
+                }
+            },
+            enabled = !isLoading && fenInput.isNotBlank(),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            if (isLoading) {
+                CircularProgressIndicator(strokeWidth = 2.dp)
+            } else {
+                Text("ابحث عن أفضل نقلة عبر الإنترنت")
+            }
+        }
+
+        errorMessage?.let { msg ->
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = msg,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+        }
+
+        result?.let { best ->
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Text(
+                        text = "أفضل نقلة: " + best.bestMoveText,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(text = best.evaluationText)
+                    if (best.continuationText.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(text = "المسار المتوقع: " + best.continuationText)
+                    }
+                }
+            }
+        }
+    }
+}
