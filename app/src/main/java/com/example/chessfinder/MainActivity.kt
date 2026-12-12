@@ -229,7 +229,7 @@ private suspend fun fetchBestMoveFromApi(fen: String): Result<BestMoveResult> =
             connection.disconnect()
 
             if (code !in 200..299) {
-                return@withContext Result.failure(Exception("خطأ من الخادم ($code):$body"))
+                return@withContext Result.failure(Exception("خطأ من الخادم ($code): $body"))
             }
 
             val json = JSONObject(body)
@@ -237,9 +237,9 @@ private suspend fun fetchBestMoveFromApi(fen: String): Result<BestMoveResult> =
             val from = json.optString("from", "")
             val to = json.optString("to", "")
             val moveLabel = when {
-                san.isNotBlank() && from.isNotBlank() && to.isNotBlank() -> "$san ($from → $to)"
+                san.isNotBlank() && from.isNotBlank() && to.isNotBlank() -> "$san ($from -> $to)"
                 san.isNotBlank() -> san
-                from.isNotBlank() && to.isNotBlank() -> "$from → $to"
+                from.isNotBlank() && to.isNotBlank() -> "$from -> $to"
                 else -> json.optString("text", "لم يتم إرجاع نقلة واضحة")
             }
 
@@ -310,4 +310,196 @@ fun ChessMoveFinderScreen() {
         if (granted) {
             launchCameraSafely()
         } else {
-            errorMessage = "يرجى السماح بصلاحية الكاميرا أو اختيار لقطة شاشة من
+            errorMessage = "يرجى السماح بصلاحية الكاميرا أو اختيار لقطة شاشة من المعرض."
+        }
+    }
+
+    val androidBitmap = remember(selectedImageUri) {
+        selectedImageUri?.let { uri ->
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    BitmapFactory.decodeStream(input)
+                }
+            }.getOrNull()
+        }
+    }
+
+    val composeBitmap = remember(androidBitmap) {
+        androidBitmap?.asImageBitmap()
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = "مستكشف أفضل نقلة شطرنج",
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = {
+                    val granted = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (granted) {
+                        launchCameraSafely()
+                    } else {
+                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                    }
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("تصوير بالكاميرا")
+            }
+
+            OutlinedButton(
+                onClick = {
+                    galleryLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("لقطة شاشة / صورة")
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(210.dp)
+                .background(Color(0xFFF0F0F0)),
+            contentAlignment = Alignment.Center
+        ) {
+            if (composeBitmap != null) {
+                Image(
+                    bitmap = composeBitmap,
+                    contentDescription = "صورة رقعة الشطرنج أو لقطة الشاشة",
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Fit
+                )
+            } else {
+                Text(
+                    text = "اختر لقطة شاشة أو التقط صورة للرقعة للمرجع",
+                    color = Color.DarkGray
+                )
+            }
+        }
+
+        OutlinedButton(
+            onClick = {
+                val bmp = androidBitmap
+                if (bmp != null) {
+                    fenInput = bitmapToFenBoard(bmp, turn)
+                    errorMessage = null
+                } else {
+                    errorMessage = "اختر لقطة شاشة أو التقط صورة أولاً."
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("استخراج FEN من الصورة")
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("دور اللعب:", fontWeight = FontWeight.Medium)
+            FilterChip(
+                selected = turn == "w",
+                onClick = {
+                    turn = "w"
+                    fenInput = applyTurnToFen(fenInput, "w")
+                },
+                label = { Text("الأبيض (w)") }
+            )
+            FilterChip(
+                selected = turn == "b",
+                onClick = {
+                    turn = "b"
+                    fenInput = applyTurnToFen(fenInput, "b")
+                },
+                label = { Text("الأسود (b)") }
+            )
+        }
+
+        OutlinedTextField(
+            value = fenInput,
+            onValueChange = { fenInput = it },
+            label = { Text("نص الموقف (FEN)") },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 2,
+            maxLines = 4
+        )
+
+        Button(
+            onClick = {
+                isLoading = true
+                errorMessage = null
+                result = null
+                scope.launch {
+                    val preparedFen = applyTurnToFen(fenInput, turn)
+                    val apiResult = fetchBestMoveFromApi(preparedFen)
+                    isLoading = false
+                    apiResult.fold(
+                        onSuccess = { result = it },
+                        onFailure = { errorMessage = it.message ?: "تعذر الاتصال بالخدمة" }
+                    )
+                }
+            },
+            enabled = !isLoading && fenInput.isNotBlank(),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            if (isLoading) {
+                CircularProgressIndicator(strokeWidth = 2.dp)
+            } else {
+                Text("ابحث عن أفضل نقلة عبر الإنترنت")
+            }
+        }
+
+        errorMessage?.let { msg ->
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = msg,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+        }
+
+        result?.let { best ->
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Text(
+                        text = "أفضل نقلة: " + best.bestMoveText,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(text = best.evaluationText)
+                    if (best.continuationText.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(text = "المسار المتوقع: " + best.continuationText)
+                    }
+                }
+            }
+        }
+    }
+}
